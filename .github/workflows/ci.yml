@@ -1,0 +1,166 @@
+# CI/CD — Playwright Lighthouse Audit Server
+#
+# Required GitHub Secrets (Settings → Secrets → Actions):
+#   RAILWAY_TOKEN        — Railway account token (railway.app → Account Settings → Tokens)
+#   RAILWAY_SERVICE_ID   — Service ID from Railway dashboard URL
+#
+# Required GitHub Variables (Settings → Variables → Actions):
+#   RAILWAY_PUBLIC_URL   — e.g. https://your-app.railway.app  (shown in deployment step URL)
+
+name: CI / CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel in-flight runs for the same branch to avoid wasted runners
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  NODE_VERSION: '20'
+
+# ─── Job 1: Lint ──────────────────────────────────────────────────────────────
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install all deps (including devDeps for ESLint)
+        run: npm ci
+
+      - name: ESLint
+        run: npm run lint
+
+# ─── Job 2: Unit tests ────────────────────────────────────────────────────────
+  test:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install all deps
+        run: npm ci
+
+      - name: Jest
+        run: npm test -- --coverage --coverageReporters=lcov --coverageReporters=text-summary
+        env:
+          AUTH_TOKEN: ci-test-token-not-a-secret
+          NODE_ENV: test
+
+      - name: Upload coverage artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: coverage/
+          retention-days: 14
+
+# ─── Job 3: Build & push Docker image ─────────────────────────────────────────
+  build:
+    name: Build & Push Image
+    needs: [lint, test]
+    runs-on: ubuntu-latest
+    # Only build on pushes to main, not on PRs (avoids pushing unreviewed images)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      packages: write  # needed to push to ghcr.io
+
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      tags: ${{ steps.meta.outputs.tags }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # Buildx enables layer caching and multi-platform builds
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Tags: latest + sha-<short-sha> so Railway can pin a specific build
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          # GitHub Actions cache — keeps Chromium layer warm between runs
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          # Generate SBOM and provenance attestations for supply-chain security
+          provenance: true
+          sbom: true
+
+      - name: Image digest
+        run: echo "Image pushed → ${{ steps.push.outputs.digest }}"
+
+# ─── Job 4: Deploy to Railway ─────────────────────────────────────────────────
+  deploy:
+    name: Deploy → Production
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+
+    # Shows "production" environment with URL in the Actions UI
+    environment:
+      name: production
+      url: ${{ vars.RAILWAY_PUBLIC_URL }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Railway CLI
+        run: npm install -g @railway/cli@latest
+
+      # --detach: fire the deploy and exit; Railway streams its own logs
+      - name: Deploy to Railway
+        run: railway up --service ${{ secrets.RAILWAY_SERVICE_ID }} --detach
+        env:
+          RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
+
+      - name: Smoke test — /health
+        # Give Railway ~45s to swap containers, then verify the endpoint is live
+        run: |
+          sleep 45
+          STATUS=$(curl -sf -o /dev/null -w "%{http_code}" "${{ vars.RAILWAY_PUBLIC_URL }}/health")
+          if [ "$STATUS" != "200" ]; then
+            echo "Health check failed — HTTP $STATUS"
+            exit 1
+          fi
+          echo "Health check passed — HTTP $STATUS"

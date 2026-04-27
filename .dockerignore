@@ -1,0 +1,14 @@
+node_modules/
+.env
+.git/
+.github/
+coverage/
+playwright-report/
+test-results/
+tests/
+*.docx
+*.md
+claude.md
+.gitignore
+eslint.config.js
+jest.config.js
